@@ -13,6 +13,7 @@
  */
 package org.heigit.ors.routing;
 
+import com.google.common.base.Strings;
 import com.graphhopper.config.CHProfile;
 import com.graphhopper.routing.ev.*;
 import com.graphhopper.storage.GraphHopperStorage;
@@ -26,16 +27,28 @@ import org.heigit.ors.routing.graphhopper.extensions.manage.ORSGraphManager;
 import org.heigit.ors.routing.graphhopper.extensions.storages.builders.BordersGraphStorageBuilder;
 import org.heigit.ors.routing.graphhopper.extensions.storages.builders.GraphStorageBuilder;
 import org.heigit.ors.routing.pathprocessors.ORSPathProcessorFactory;
+import org.heigit.ors.util.AppInfo;
 import org.heigit.ors.util.TimeUtility;
 import org.json.simple.JSONObject;
+import org.springframework.util.FileSystemUtils;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.text.SimpleDateFormat;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Function;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
 
 /**
  * This class generates {@link RoutingProfile} classes and is used by mostly all service classes e.g.
@@ -141,7 +154,83 @@ public class RoutingProfile {
             if (!file2.exists())
                 Files.write(pathTimestamp, Long.toString(file.length()).getBytes());
         }
+
+        if (Boolean.TRUE.equals(engineProperties.getPreparationMode())) {
+            prepareGeneratedGraphForUpload(profileProperties, AppInfo.GRAPH_VERSION);
+        }
         return gh;
+    }
+
+    /**
+     * Prepares the generated graph for upload when running in preparation mode.
+     *
+     * <p>This is a static helper method which expects a fully-initialized {@link ProfileProperties}
+     * instance and prepares the graph files located under {@code profileProperties.getGraphPath()/profileProperties.getProfileName()}.
+     * The method performs the following steps:
+     * <ul>
+     *     <li>Constructs a graph name using the profile group, graph extent, the application graph version and the encoder name, separated by underscores.</li>
+     *     <li>Copies the graph build info file ("graph_build_info.yml") from the profile directory to the graph path, renaming it to "{graphName}.yml".</li>
+     *     <li>Creates a ZIP archive of the graph directory, saving it as "{graphName}.ghz" in the graph path.</li>
+     *     <li>Deletes the original graph directory after archiving.</li>
+     * </ul>
+     *
+     * <p>Important behaviour and error handling:
+     * <ul>
+     *     <li>The method is defensive: IO errors while copying the graph build info or while creating the archive are logged and cause an early return so no further steps are executed.</li>
+     *     <li>Errors while deleting the original graph directory are caught and logged; the method does not rethrow them.</li>
+     *     <li>This method mutates the filesystem (creates files and archives, and attempts to delete directories). Tests that exercise it should use temporary directories.</li>
+     * </ul>
+     *
+     * @param profileProperties profile properties holding graph path and profile name; must not be null and must include a non-null graph path and profile name
+     */
+    public static void prepareGeneratedGraphForUpload(ProfileProperties profileProperties, String graphVersion) {
+        LOGGER.info("Running in preparation_mode, preparing graph for upload");
+        String profileGroup = Strings.isNullOrEmpty(profileProperties.getBuild().getProfileGroup()) ? "unknownGroup" : profileProperties.getBuild().getProfileGroup();
+        String graphExtent = Strings.isNullOrEmpty(profileProperties.getBuild().getGraphExtent()) ? "unknownExtent" : profileProperties.getBuild().getGraphExtent();
+        String encoderName = Strings.isNullOrEmpty(profileProperties.getEncoderName().toString()) ? "unknownEncoder" : profileProperties.getEncoderName().toString();
+        String graphName = String.join("_", profileGroup, graphExtent, graphVersion, encoderName);
+        Path graphFilesPath = profileProperties.getGraphPath().resolve(profileProperties.getProfileName());
+
+        // copy graph_build_info.yml to {graphName}.yml
+        try {
+            Path graphInfoSrc = graphFilesPath.resolve("graph_build_info.yml");
+            Path graphInfoDst = profileProperties.getGraphPath().resolve(graphName + ".yml");
+            Files.copy(graphInfoSrc, graphInfoDst, REPLACE_EXISTING);
+            LOGGER.info("Copied graph info from %s to %s".formatted(graphInfoSrc.toString(), graphInfoDst.toString()));
+        } catch (IOException e) {
+            LOGGER.error("Failed to copy graph build info: %s".formatted(e.toString()));
+            return;
+        }
+
+        // create a zip archive of all files in graphFilesPath with .ghz extension
+        Path graphArchiveDst = profileProperties.getGraphPath().resolve(graphName + ".ghz");
+        try (FileOutputStream fos = new FileOutputStream(graphArchiveDst.toFile()); ZipOutputStream zos = new ZipOutputStream(fos)) {
+            for (File file : Objects.requireNonNull(graphFilesPath.toFile().listFiles())) {
+                if (!Files.isDirectory(file.toPath())) {
+                    try (FileInputStream fis = new FileInputStream(file)) {
+                        ZipEntry zipEntry = new ZipEntry(graphFilesPath.relativize(file.toPath()).toString());
+                        zos.putNextEntry(zipEntry);
+                        byte[] buffer = new byte[1024];
+                        int len;
+                        while ((len = fis.read(buffer)) > 0) {
+                            zos.write(buffer, 0, len);
+                        }
+                    }
+                }
+            }
+            LOGGER.info("Created archive %s".formatted(graphArchiveDst.toString()));
+        } catch (IOException e) {
+            LOGGER.error("Failed to create archive: %s".formatted(e.toString()));
+            return;
+        }
+
+        // delete original graph files
+        try {
+            FileSystemUtils.deleteRecursively(graphFilesPath);
+            LOGGER.info("Deleted original graph files at %s after archiving.".formatted(graphFilesPath.toString()));
+        } catch (IOException e) {
+            LOGGER.error("Failed to delete graph files: %s".formatted(e.toString()));
+        }
     }
 
     public boolean hasCHProfile(String profileName) {
@@ -211,7 +300,7 @@ public class RoutingProfile {
     }
 
     public void updateDynamicData(String key, int edgeID, String value) {
-        Function<String,Object> stateFromString = null;
+        Function<String, Object> stateFromString = null;
         switch (key) {
             case LogieBorders.KEY:
                 stateFromString = s -> LogieBorders.valueOf(s.replace(" ", "_").toUpperCase());
